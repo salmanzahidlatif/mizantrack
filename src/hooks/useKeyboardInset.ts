@@ -9,6 +9,8 @@ export type KeyboardInsetState = Readonly<{
 
 const KEYBOARD_OPEN_THRESHOLD = 24;
 const KEYBOARD_INSET_PROPERTY = "--keyboard-inset";
+const VISUAL_VIEWPORT_HEIGHT_PROPERTY = "--visual-viewport-height";
+const VISUAL_VIEWPORT_BOTTOM_PROPERTY = "--visual-viewport-bottom";
 const STATE_SETTLE_DELAY = 80;
 const KEYBOARD_SCROLL_CONTAINER_SELECTOR = "[data-keyboard-scroll-container='true']";
 const FOCUSABLE_FIELD_SELECTOR =
@@ -16,23 +18,43 @@ const FOCUSABLE_FIELD_SELECTOR =
 const FOCUS_SCROLL_DELAYS = [0, 120, 280, 420];
 const FOCUS_SCROLL_MARGIN = 12;
 
-function getKeyboardInset() {
+type ViewportMetrics = Readonly<{
+	/** Distance from the layout viewport's bottom edge up to the visible area's bottom edge. */
+	keyboardInset: number;
+	/** How much of the layout viewport the keyboard hides, however iOS has panned the page. */
+	keyboardHeight: number;
+	visibleHeight: number;
+}>;
+
+function getViewportMetrics(): ViewportMetrics | null {
 	if (typeof window === "undefined" || !window.visualViewport) {
-		return 0;
+		return null;
 	}
 
 	const { height, offsetTop } = window.visualViewport;
-	const inset = window.innerHeight - (height + offsetTop);
 
-	return Math.max(0, Math.round(inset));
+	return {
+		keyboardInset: Math.max(0, Math.round(window.innerHeight - (height + offsetTop))),
+		keyboardHeight: Math.max(0, Math.round(window.innerHeight - height)),
+		visibleHeight: Math.max(0, Math.round(height)),
+	};
 }
 
-function setKeyboardInsetProperty(inset: number) {
+function setKeyboardInsetProperty(inset: number, visibleHeight?: number) {
 	if (typeof document === "undefined") {
 		return;
 	}
 
-	document.documentElement.style.setProperty(KEYBOARD_INSET_PROPERTY, `${inset}px`);
+	const { style } = document.documentElement;
+	style.setProperty(KEYBOARD_INSET_PROPERTY, `${inset}px`);
+	// Bottom sheets pin themselves to the visible area while the keyboard is up, so iOS
+	// panning the page cannot push their header and first fields off the top of the screen.
+	style.setProperty(VISUAL_VIEWPORT_BOTTOM_PROPERTY, `${inset}px`);
+	if (visibleHeight === undefined) {
+		style.removeProperty(VISUAL_VIEWPORT_HEIGHT_PROPERTY);
+	} else {
+		style.setProperty(VISUAL_VIEWPORT_HEIGHT_PROPERTY, `${visibleHeight}px`);
+	}
 }
 
 function getKeyboardInsetProperty() {
@@ -141,11 +163,14 @@ export function useKeyboardInset(): KeyboardInsetState {
 		function update() {
 			frameRef.current = null;
 
-			const keyboardInset = getKeyboardInset();
-			const isKeyboardOpen = keyboardInset > KEYBOARD_OPEN_THRESHOLD;
+			const metrics = getViewportMetrics();
+			const keyboardInset = metrics?.keyboardInset ?? 0;
+			// iOS pans the page to reveal a focused field, which shrinks the bottom inset
+			// towards zero while the keyboard is still up; its height is the reliable signal.
+			const isKeyboardOpen = (metrics?.keyboardHeight ?? 0) > KEYBOARD_OPEN_THRESHOLD;
 
 			lastInsetRef.current = keyboardInset;
-			setKeyboardInsetProperty(keyboardInset);
+			setKeyboardInsetProperty(keyboardInset, metrics?.visibleHeight);
 
 			if (lastOpenRef.current !== isKeyboardOpen) {
 				commitState(keyboardInset, isKeyboardOpen);
@@ -157,8 +182,11 @@ export function useKeyboardInset(): KeyboardInsetState {
 
 			settleTimeoutRef.current = window.setTimeout(() => {
 				settleTimeoutRef.current = null;
-				const settledInset = lastInsetRef.current;
-				commitState(settledInset, settledInset > KEYBOARD_OPEN_THRESHOLD);
+				const settled = getViewportMetrics();
+				commitState(
+					settled?.keyboardInset ?? lastInsetRef.current,
+					(settled?.keyboardHeight ?? 0) > KEYBOARD_OPEN_THRESHOLD
+				);
 			}, STATE_SETTLE_DELAY);
 		}
 

@@ -261,7 +261,7 @@ export function AccountDrawer({ userId }: AccountDrawerProps) {
 						</div>
 					</div>
 
-					<DrawerFooter className="pb-safe shrink-0 border-t border-border/60 bg-popover/95 px-4 pt-3 [padding-bottom:calc(env(safe-area-inset-bottom,0px)_+_var(--keyboard-inset,0px)_+_0.75rem)] supports-backdrop-filter:backdrop-blur">
+					<DrawerFooter className="pb-safe shrink-0 border-t border-border/60 bg-popover/95 px-4 pt-3 [padding-bottom:calc(env(safe-area-inset-bottom,0px)_+_var(--keyboard-inset,0px)_+_0.75rem)] group-data-[keyboard-open=true]/drawer-content:[padding-bottom:0.75rem] supports-backdrop-filter:backdrop-blur">
 						<Button type="submit" form={ACCOUNT_FORM_ID} disabled={isSubmitting} className="w-full">
 							{isSubmitting ? "Saving…" : editAccountId ? "Save Changes" : "Add Account"}
 						</Button>
@@ -269,7 +269,7 @@ export function AccountDrawer({ userId }: AccountDrawerProps) {
 							<Button
 								variant="outline"
 								type="button"
-								className="w-full"
+								className="w-full group-data-[keyboard-open=true]/drawer-content:hidden"
 								onClick={closeAccountDrawer}>
 								Cancel
 							</Button>

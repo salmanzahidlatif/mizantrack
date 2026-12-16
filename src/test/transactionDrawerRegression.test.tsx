@@ -368,6 +368,47 @@ describe("TransactionDrawer form reset regressions", () => {
 	});
 });
 
+describe("TransactionDrawer keyboard layout", () => {
+	it("pins the sheet to the visible area when iOS pans the page instead of resizing it", async () => {
+		const innerHeight = window.innerHeight;
+		const originalViewport = window.visualViewport;
+		// iOS: an 844pt layout viewport, a 336pt keyboard, and the page panned up by the
+		// full keyboard height, so no inset is left below the visible area at all.
+		Object.defineProperty(window, "innerHeight", { configurable: true, value: 844 });
+		Object.defineProperty(window, "visualViewport", {
+			configurable: true,
+			value: {
+				height: 508,
+				offsetTop: 336,
+				addEventListener: vi.fn(),
+				removeEventListener: vi.fn(),
+			},
+		});
+
+		try {
+			render(<TransactionDrawer userId="user-1" />);
+
+			await waitFor(() =>
+				expect(document.querySelector("[data-slot='drawer-content']")).toHaveAttribute(
+					"data-keyboard-open",
+					"true"
+				)
+			);
+			const rootStyle = document.documentElement.style;
+			expect(rootStyle.getPropertyValue("--visual-viewport-height")).toBe("508px");
+			expect(rootStyle.getPropertyValue("--visual-viewport-bottom")).toBe("0px");
+		} finally {
+			Object.defineProperty(window, "innerHeight", { configurable: true, value: innerHeight });
+			Object.defineProperty(window, "visualViewport", {
+				configurable: true,
+				value: originalViewport,
+			});
+			document.documentElement.style.removeProperty("--visual-viewport-height");
+			document.documentElement.style.removeProperty("--visual-viewport-bottom");
+		}
+	});
+});
+
 describe("TransactionDrawer keyboard focus scrolling", () => {
 	it("scrolls the transaction form body, not the page, when the keyboard inset makes the focused amount field hidden", async () => {
 		vi.useFakeTimers();

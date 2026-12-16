@@ -150,12 +150,18 @@ function DrawerContent({
 				className={cn(
 					"group/drawer-content fixed z-50 flex h-auto [transform:translateZ(0)] flex-col overflow-y-auto overscroll-contain border-border/60 bg-popover text-sm text-popover-foreground shadow-[var(--shadow-sheet)] outline-none [-webkit-overflow-scrolling:touch] [backface-visibility:hidden] data-[vaul-drawer-direction=bottom]:inset-x-0 data-[vaul-drawer-direction=bottom]:bottom-0 data-[vaul-drawer-direction=bottom]:mt-24 data-[vaul-drawer-direction=bottom]:max-h-[88dvh] data-[vaul-drawer-direction=bottom]:rounded-t-3xl data-[vaul-drawer-direction=bottom]:border-t data-[vaul-drawer-direction=bottom]:pb-[calc(env(safe-area-inset-bottom,0px)_+_var(--keyboard-inset,0px))] data-[vaul-drawer-direction=left]:inset-y-0 data-[vaul-drawer-direction=left]:left-0 data-[vaul-drawer-direction=left]:w-3/4 data-[vaul-drawer-direction=left]:rounded-r-3xl data-[vaul-drawer-direction=left]:border-r data-[vaul-drawer-direction=right]:inset-y-0 data-[vaul-drawer-direction=right]:right-0 data-[vaul-drawer-direction=right]:w-3/4 data-[vaul-drawer-direction=right]:rounded-l-3xl data-[vaul-drawer-direction=right]:border-l data-[vaul-drawer-direction=top]:inset-x-0 data-[vaul-drawer-direction=top]:top-0 data-[vaul-drawer-direction=top]:mb-24 data-[vaul-drawer-direction=top]:max-h-[88dvh] data-[vaul-drawer-direction=top]:rounded-b-3xl data-[vaul-drawer-direction=top]:border-b data-[vaul-snap-points=true]:h-[calc(100dvh_-_env(safe-area-inset-top,0px)_-_1rem)] data-[vaul-snap-points=true]:max-h-[95dvh] data-[vaul-drawer-direction=left]:sm:max-w-sm data-[vaul-drawer-direction=right]:sm:max-w-sm",
 					"data-[vaul-drawer-direction=bottom]:slide-up-sheet motion-reduce:animate-none motion-reduce:transition-none",
+					// While the keyboard is up, sit on the visible area's bottom edge and never
+					// grow taller than it: iOS pans the page instead of resizing it, which would
+					// otherwise push the header and first fields above the top of the screen.
+					// Children stop adding the keyboard inset themselves, since the sheet now
+					// already clears the keyboard.
+					"data-[keyboard-open=true]:[--keyboard-inset:0px] data-[keyboard-open=true]:data-[vaul-drawer-direction=bottom]:bottom-[var(--visual-viewport-bottom,0px)] data-[keyboard-open=true]:data-[vaul-drawer-direction=bottom]:max-h-[var(--visual-viewport-height,100dvh)] data-[keyboard-open=true]:data-[vaul-drawer-direction=bottom]:pb-0",
 					className
 				)}
 				style={style}
 				{...props}>
 				{showHandle && (
-					<div className="hidden h-12 shrink-0 touch-none items-center justify-center px-4 group-data-[vaul-drawer-direction=bottom]/drawer-content:flex">
+					<div className="hidden h-12 shrink-0 touch-none items-center justify-center px-4 group-data-[keyboard-open=true]/drawer-content:!hidden group-data-[vaul-drawer-direction=bottom]/drawer-content:flex">
 						<DrawerPrimitive.Handle className="group/drawer-handle relative !h-12 !w-24 !touch-none !rounded-none !bg-transparent !opacity-100">
 							<span className="pointer-events-none absolute top-1/2 left-1/2 h-1.5 w-12 -translate-x-1/2 -translate-y-1/2 rounded-full bg-muted-foreground/30 transition-[opacity,transform,background-color] duration-[var(--dur-fast)] ease-[var(--ease-spring)] group-active/drawer-handle:scale-110 group-active/drawer-handle:bg-muted-foreground/45" />
 						</DrawerPrimitive.Handle>
