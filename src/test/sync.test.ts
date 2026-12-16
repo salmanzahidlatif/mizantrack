@@ -40,6 +40,10 @@ vi.mock("firebase/firestore", () => ({
 	startAfter: vi.fn((docSnap: unknown) => ({ type: "startAfter", docSnap })),
 	query: vi.fn(),
 	where: vi.fn(),
+	documentId: vi.fn(() => "__name__"),
+	Timestamp: {
+		fromMillis: (millis: number) => ({ toMillis: () => millis }),
+	},
 	orderBy: vi.fn(),
 	serverTimestamp: vi.fn(() => ({ __type: "serverTimestamp" })),
 }));
@@ -1178,7 +1182,7 @@ describe("syncAll — server syncedAt cursors", () => {
 
 			const constraints = queryRef.constraints ?? [];
 			const whereConstraint = constraints.find(
-				(constraint): constraint is { operator: string; value: number } =>
+				(constraint): constraint is { operator: string; value: unknown } =>
 					typeof constraint === "object" &&
 					constraint !== null &&
 					(constraint as { type?: unknown }).type === "where"
@@ -1195,15 +1199,20 @@ describe("syncAll — server syncedAt cursors", () => {
 					constraint !== null &&
 					(constraint as { type?: unknown }).type === "startAfter"
 			);
-			const cursor = whereConstraint?.value ?? 0;
+			// Real Firestore range filters never match across value types, so a number
+			// cursor against Timestamp `syncedAt` values must return nothing here too.
+			const cursorValue = whereConstraint?.value as { toMillis?: () => number } | undefined;
+			const cursor = typeof cursorValue?.toMillis === "function" ? cursorValue.toMillis() : null;
 			const pageSize = limitConstraint?.count ?? docs.length;
 			const startAfterDoc = startAfterConstraint?.docSnap;
 			const startAfterIndex = startAfterDoc ? docs.indexOf(startAfterDoc) + 1 : 0;
 			const pageDocs = docs
 				.slice(startAfterIndex)
 				.filter((docSnap) => {
+					if (!whereConstraint) return true;
+					if (cursor === null) return false;
 					const syncedAt = (docSnap.data().syncedAt as { toMillis: () => number }).toMillis();
-					return whereConstraint?.operator === ">=" ? syncedAt >= cursor : syncedAt > cursor;
+					return whereConstraint.operator === ">=" ? syncedAt >= cursor : syncedAt > cursor;
 				})
 				.slice(0, pageSize);
 

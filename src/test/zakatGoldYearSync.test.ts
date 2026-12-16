@@ -39,6 +39,10 @@ vi.mock("firebase/firestore", () => ({
 	startAfter: vi.fn((docSnap: unknown) => ({ type: "startAfter", docSnap })),
 	query: vi.fn(),
 	where: vi.fn(),
+	documentId: vi.fn(() => "__name__"),
+	Timestamp: {
+		fromMillis: (millis: number) => ({ toMillis: () => millis }),
+	},
 	orderBy: vi.fn(),
 	serverTimestamp: vi.fn(() => ({ __type: "serverTimestamp" })),
 }));

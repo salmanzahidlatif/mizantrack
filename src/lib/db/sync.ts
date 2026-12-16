@@ -11,6 +11,7 @@ import {
 	serverTimestamp,
 	setDoc,
 	startAfter,
+	Timestamp,
 	type DocumentData,
 	type Firestore,
 	type Query,
@@ -1097,19 +1098,24 @@ async function pullRemoteRecords(
 		cursorBlocked = true;
 	};
 
+	// `syncedAt` is stored as a server Timestamp, and Firestore range filters only match
+	// values of the same type: comparing it to a plain number matched nothing, so every
+	// incremental pull came back empty and other devices never received edits.
+	const cursorTimestamp = Timestamp.fromMillis(cursor);
+
 	while (true) {
 		const baseCollection = collection(firestore, `users/${userId}/${tableName}`);
 		const remoteQuery: Query<DocumentData, DocumentData> = lastDocSnap
 			? query(
 					baseCollection,
-					where("syncedAt", ">=", cursor),
+					where("syncedAt", ">=", cursorTimestamp),
 					orderBy("syncedAt"),
 					startAfter(lastDocSnap),
 					firestoreLimit(FIRESTORE_PULL_PAGE_SIZE)
 				)
 			: query(
 					baseCollection,
-					where("syncedAt", ">=", cursor),
+					where("syncedAt", ">=", cursorTimestamp),
 					orderBy("syncedAt"),
 					firestoreLimit(FIRESTORE_PULL_PAGE_SIZE)
 				);
