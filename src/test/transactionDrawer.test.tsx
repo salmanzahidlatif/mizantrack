@@ -86,8 +86,22 @@ describe("TransactionDrawer option lists", () => {
 		expectUniqueIds(hiddenOptions);
 	});
 
+	it("keeps the Cash account first even when other accounts are used more", () => {
+		const cash = { ...account("acc-cash", "PKR"), title: " Cash " };
+		const wallet = account("wallet", "PKR");
+		const bank = account("bank", "PKR");
+		const usage = { bank: 9, wallet: 4, "acc-cash": 0 };
+
+		expect(
+			ids(getTransactionAccountOptions([bank, wallet, cash], [], "PKR", undefined, usage))
+		).toEqual(["acc-cash", "bank", "wallet"]);
+		expect(
+			ids(getTransferDestinationAccounts([bank, wallet, cash], [], "wallet", undefined, usage))
+		).toEqual(["acc-cash", "bank"]);
+	});
+
 	it("keeps currency filtering and appends an edited out-of-filter account without duplicates", () => {
-		const pkrAccount = account("cash", "PKR");
+		const pkrAccount = account("savings", "PKR");
 		const anotherPkrAccount = account("bank", "PKR");
 		const hiddenEditedAccount = account("wallet", "AED");
 
@@ -96,10 +110,10 @@ describe("TransactionDrawer option lists", () => {
 			[hiddenEditedAccount],
 			"PKR",
 			hiddenEditedAccount.id,
-			{ wallet: 99, bank: 3, cash: 1 }
+			{ wallet: 99, bank: 3, savings: 1 }
 		);
 
-		expect(ids(options)).toEqual(["bank", "cash", "wallet"]);
+		expect(ids(options)).toEqual(["bank", "savings", "wallet"]);
 		expectUniqueIds(options);
 	});
 

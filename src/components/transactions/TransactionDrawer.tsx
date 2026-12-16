@@ -132,6 +132,17 @@ export function includeRecordsById<T extends { id: string }>(
 	return merged;
 }
 
+export function isCashAccount(account: Pick<Account, "title">): boolean {
+	return account.title.trim().toLocaleLowerCase() === "cash";
+}
+
+/** Cash is the everyday account, so it leads the picker however the rest rank by usage. */
+export function withCashAccountsFirst<T extends Pick<Account, "title">>(accounts: T[]): T[] {
+	const cash = accounts.filter(isCashAccount);
+	if (cash.length === 0) return accounts;
+	return [...cash, ...accounts.filter((account) => !isCashAccount(account))];
+}
+
 export function getTransactionAccountOptions(
 	accounts: Account[],
 	editAccounts: Account[],
@@ -142,9 +153,9 @@ export function getTransactionAccountOptions(
 	const currencyAccounts = currency
 		? accounts.filter((account) => normalizeCurrencyCode(account.currency) === currency)
 		: accounts;
-	const sortedCurrencyAccounts = usageCounts
-		? sortRecordsByUsage(currencyAccounts, usageCounts)
-		: currencyAccounts;
+	const sortedCurrencyAccounts = withCashAccountsFirst(
+		usageCounts ? sortRecordsByUsage(currencyAccounts, usageCounts) : currencyAccounts
+	);
 
 	return includeRecordsById(sortedCurrencyAccounts, editAccounts, [selectedAccountId]);
 }
@@ -168,9 +179,9 @@ export function getTransferDestinationAccounts(
 					currencyCodesMatch(account.currency, sourceAccount.currency)
 			)
 		: [];
-	const sortedSameCurrencyAccounts = usageCounts
-		? sortRecordsByUsage(sameCurrencyAccounts, usageCounts)
-		: sameCurrencyAccounts;
+	const sortedSameCurrencyAccounts = withCashAccountsFirst(
+		usageCounts ? sortRecordsByUsage(sameCurrencyAccounts, usageCounts) : sameCurrencyAccounts
+	);
 
 	return includeRecordsById(sortedSameCurrencyAccounts, editAccounts, [
 		selectedDestinationAccountId,
@@ -636,6 +647,47 @@ export function TransactionDrawer({ userId }: TransactionDrawerProps) {
 						data-keyboard-scroll-container="true"
 						className="min-h-0 flex-1 scroll-pb-[calc(8rem_+_var(--keyboard-inset,0px))] space-y-4 overflow-y-auto overscroll-contain px-4 py-4"
 						onFocusCapture={(event) => scrollFocusedFieldIntoView(event.target)}>
+						{/* Amount */}
+						<div className="space-y-1.5">
+							<Label htmlFor="txn-amount">
+								Amount *
+								{amountCurrencyLabel && (
+									<span className="ml-1 text-xs font-normal text-muted-foreground">
+										{amountCurrencyLabel}
+									</span>
+								)}
+							</Label>
+							<Input
+								id="txn-amount"
+								type="number"
+								step="0.01"
+								min="0.01"
+								placeholder="0.00"
+								autoFocus
+								{...register("amount")}
+							/>
+							{errors.amount && <p className="text-xs text-destructive">{errors.amount.message}</p>}
+						</div>
+
+						{/* Type tabs */}
+						<div className="flex gap-2">
+							{TYPE_TABS.map((t) => (
+								<button
+									key={t}
+									type="button"
+									onClick={() => {
+										setValue("type", t, { shouldValidate: true });
+										setValue("categoryId", undefined);
+										setValue("toAccountId", undefined);
+									}}
+									className={`flex-1 rounded-lg border py-2 text-sm font-medium transition-colors ${
+										watchedType === t ? TYPE_COLOR[t] : TYPE_INACTIVE
+									}`}>
+									{t}
+								</button>
+							))}
+						</div>
+
 						{/* Recurring series scope */}
 						{editTransactionId && editRecurrenceId && (
 							<div
@@ -673,47 +725,6 @@ export function TransactionDrawer({ userId }: TransactionDrawerProps) {
 								)}
 							</div>
 						)}
-
-						{/* Type tabs */}
-						<div className="flex gap-2">
-							{TYPE_TABS.map((t) => (
-								<button
-									key={t}
-									type="button"
-									onClick={() => {
-										setValue("type", t, { shouldValidate: true });
-										setValue("categoryId", undefined);
-										setValue("toAccountId", undefined);
-									}}
-									className={`flex-1 rounded-lg border py-2 text-sm font-medium transition-colors ${
-										watchedType === t ? TYPE_COLOR[t] : TYPE_INACTIVE
-									}`}>
-									{t}
-								</button>
-							))}
-						</div>
-
-						{/* Amount */}
-						<div className="space-y-1.5">
-							<Label htmlFor="txn-amount">
-								Amount *
-								{amountCurrencyLabel && (
-									<span className="ml-1 text-xs font-normal text-muted-foreground">
-										{amountCurrencyLabel}
-									</span>
-								)}
-							</Label>
-							<Input
-								id="txn-amount"
-								type="number"
-								step="0.01"
-								min="0.01"
-								placeholder="0.00"
-								autoFocus
-								{...register("amount")}
-							/>
-							{errors.amount && <p className="text-xs text-destructive">{errors.amount.message}</p>}
-						</div>
 
 						{/* Date */}
 						<div className="space-y-1.5">
