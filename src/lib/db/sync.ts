@@ -1,6 +1,8 @@
+import Dexie from "dexie";
 import {
 	collection,
 	doc,
+	documentId,
 	getDocs,
 	getDoc,
 	getCountFromServer,
@@ -15,6 +17,7 @@ import {
 	type DocumentData,
 	type Firestore,
 	type Query,
+	type QueryConstraint,
 	type QueryDocumentSnapshot,
 	writeBatch,
 	where,
@@ -781,7 +784,7 @@ function syncManifestMismatchError(mismatch: SyncManifestMismatch): SyncErrorDet
 	return {
 		scope: mismatch.table,
 		phase: "pull",
-		message: `Sync incomplete: Firebase manifest reports ${mismatch.remote} ${mismatch.table} records, but this device has ${mismatch.local}. Open Backup counts and run Repair from Firebase for ${mismatch.table}.`,
+		message: `Sync incomplete: Firebase manifest reports ${mismatch.remote} ${mismatch.table} records, but this device has ${mismatch.local} even after automatic reconciliation. Another device may still be uploading; the next sync will check again.`,
 		quotaExceeded: false,
 	};
 }
@@ -923,6 +926,38 @@ export async function syncAll(
 					allowDecrease: true,
 				})) ?? manifest;
 			manifestMismatches = await getSyncManifestMismatches(userId, manifest);
+		}
+		// Heal count drift automatically instead of asking the owner to run a manual
+		// full-collection repair: only the ID ranges whose counts differ are downloaded.
+		if (manifestMismatches.length > 0) {
+			const reconciledTables: SyncableTable[] = [];
+			for (const mismatch of manifestMismatches) {
+				try {
+					const reconcile = await reconcileTableWithFirestore(userId, mismatch.table, {
+						firestore,
+					});
+					reconciledTables.push(mismatch.table);
+					totalPulled += reconcile.pulled;
+					totalPushed += reconcile.pushed;
+					if (reconcile.pulled > 0) pulledCoreChanges = true;
+					const tableResult = tables[mismatch.table];
+					if (tableResult) {
+						tableResult.pulled += reconcile.pulled;
+						tableResult.pushed += reconcile.pushed;
+					}
+				} catch (error) {
+					const syncError = normalizeSyncError(mismatch.table, "pull", error);
+					errors.push(syncError);
+					if (syncError.quotaExceeded) {
+						stoppedForQuota = true;
+						break;
+					}
+				}
+			}
+			if (reconciledTables.length > 0) {
+				manifest = (await readSyncManifest(userId, firestore)) ?? manifest;
+				manifestMismatches = await getSyncManifestMismatches(userId, manifest);
+			}
 		}
 		if (manifestMismatches.length > 0) {
 			errors.push(...manifestMismatches.map(syncManifestMismatchError));
@@ -1324,6 +1359,191 @@ export async function repairSyncFromFirestore(
 		totalStamped: results.reduce((sum, result) => sum + result.stamped, 0),
 		totalMarkedPending: results.reduce((sum, result) => sum + result.markedPending, 0),
 	};
+}
+
+/**
+ * Below this many Firebase documents a mismatched ID range is downloaded outright:
+ * one page of reads costs less than more rounds of count queries would.
+ */
+export const RECONCILE_LEAF_SIZE = FIRESTORE_PULL_PAGE_SIZE;
+
+/** A half-open document-ID range `[lo, hi)`; `hi: null` means unbounded. */
+type IdRange = { lo: string; hi: string | null };
+
+export interface SyncReconcileResult {
+	table: SyncableTable;
+	/** Exact Firebase total before reconciling. */
+	remoteTotal: number;
+	/** Local total before reconciling. */
+	localTotal: number;
+	/** Count aggregation queries issued (each costs 1 read per 1,000 matched documents). */
+	countQueries: number;
+	/** Documents actually downloaded from the ranges that differed. */
+	remoteScanned: number;
+	pulled: number;
+	stamped: number;
+	/** Local rows Firebase lacked or held an older copy of, uploaded by this reconcile. */
+	pushed: number;
+}
+
+function idRangeConstraints(range: IdRange): QueryConstraint[] {
+	const constraints: QueryConstraint[] = [];
+	if (range.lo !== "") constraints.push(where(documentId(), ">=", range.lo));
+	if (range.hi !== null) constraints.push(where(documentId(), "<", range.hi));
+	return constraints;
+}
+
+function localIdRange(userId: string, tableName: SyncableTable, range: IdRange) {
+	return getLocalSyncTable(tableName)
+		.where("[userId+id]")
+		.between([userId, range.lo], [userId, range.hi ?? Dexie.maxKey], true, false);
+}
+
+/**
+ * Brings one table's local copy level with Firebase without reading the whole
+ * collection. Matching totals for an ID range are taken as "in sync"; a range that
+ * differs is split at the local median ID and only the half whose counts disagree is
+ * explored further, until a range is small enough to download. A handful of missing
+ * rows in a ten-million-row table therefore costs roughly two count passes (~20k
+ * reads) plus one small page, instead of ten million document reads.
+ *
+ * Changed-but-not-missing rows are not this function's job: the incremental
+ * `syncedAt` pull already carries every edit. This only heals count drift.
+ */
+export async function reconcileTableWithFirestore(
+	userId: string,
+	tableName: SyncableTable,
+	options: { firestore?: Firestore } = {}
+): Promise<SyncReconcileResult> {
+	const firestore =
+		options.firestore ??
+		(await withFirestoreTimeout(getFirestoreForUser(userId), "opening Firebase"));
+	if (!firestore) throw new Error("Firebase not configured.");
+
+	const baseCollection = collection(firestore, `users/${userId}/${tableName}`);
+	const result: SyncReconcileResult = {
+		table: tableName,
+		remoteTotal: 0,
+		localTotal: 0,
+		countQueries: 0,
+		remoteScanned: 0,
+		pulled: 0,
+		stamped: 0,
+		pushed: 0,
+	};
+	let invalidatedAnalytics = false;
+	const ensureAnalyticsInvalidated = async () => {
+		if (!invalidatedAnalytics) {
+			await invalidateAnalyticsCache(userId);
+			invalidatedAnalytics = true;
+		}
+	};
+	const stampOnlyIds: string[] = [];
+
+	const countRemote = async (range: IdRange): Promise<number> => {
+		result.countQueries++;
+		const snap = await withFirestoreTimeout(
+			getCountFromServer(query(baseCollection, ...idRangeConstraints(range))),
+			`counting ${tableName}`,
+			FIRESTORE_PAGE_SYNC_TIMEOUT_MS
+		);
+		return snap.data().count;
+	};
+
+	const downloadRange = async (range: IdRange): Promise<void> => {
+		const remoteIds = new Set<string>();
+		let lastDocSnap: QueryDocumentSnapshot<unknown, DocumentData> | null = null;
+
+		while (true) {
+			const constraints = [
+				...idRangeConstraints(range),
+				orderBy(documentId()),
+				...(lastDocSnap ? [startAfter(lastDocSnap)] : []),
+				firestoreLimit(FIRESTORE_PULL_PAGE_SIZE),
+			];
+			const snap: Awaited<ReturnType<typeof getDocs>> = await withFirestoreTimeout(
+				getDocs(query(baseCollection, ...constraints)),
+				`reconciling ${tableName}`,
+				FIRESTORE_PAGE_SYNC_TIMEOUT_MS
+			);
+			result.remoteScanned += snap.docs.length;
+
+			for (const docSnap of snap.docs) {
+				remoteIds.add(docSnap.id);
+				const applied = await applyRemoteRecord(tableName, docSnap, {
+					invalidateAnalytics: ensureAnalyticsInvalidated,
+				});
+				if (applied.pulled) result.pulled++;
+				if (applied.needsStamp) stampOnlyIds.push(docSnap.id);
+			}
+
+			lastDocSnap = snap.docs[snap.docs.length - 1] ?? null;
+			if (snap.docs.length < FIRESTORE_PULL_PAGE_SIZE) break;
+		}
+
+		// Rows this device holds that Firebase never received go back up.
+		const localOnlyIds = (await localIdRange(userId, tableName, range).primaryKeys()).filter(
+			(id) => !remoteIds.has(String(id))
+		);
+		if (localOnlyIds.length > 0) {
+			await getLocalSyncTable(tableName)
+				.where("id")
+				.anyOf(localOnlyIds)
+				.modify({ pendingSync: true } as Partial<SyncableRecord>);
+		}
+	};
+
+	const reconcileRange = async (range: IdRange, remoteCount: number): Promise<void> => {
+		const localCount = await localIdRange(userId, tableName, range).count();
+		if (localCount === remoteCount) return;
+
+		if (remoteCount <= RECONCILE_LEAF_SIZE || localCount < 2) {
+			await downloadRange(range);
+			return;
+		}
+
+		// Splitting at the local median keeps both halves populated, so every step
+		// strictly shrinks the range. Only the left half needs a count query; the
+		// right half's Firebase total is whatever the parent had left over.
+		const median = (await localIdRange(userId, tableName, range)
+			.offset(Math.floor(localCount / 2))
+			.first()) as SyncableRecord | undefined;
+		if (!median || median.id <= range.lo) {
+			await downloadRange(range);
+			return;
+		}
+
+		const left: IdRange = { lo: range.lo, hi: median.id };
+		const right: IdRange = { lo: median.id, hi: range.hi };
+		const leftRemote = await countRemote(left);
+		await reconcileRange(left, leftRemote);
+		await reconcileRange(right, Math.max(0, remoteCount - leftRemote));
+	};
+
+	const fullRange: IdRange = { lo: "", hi: null };
+	result.remoteTotal = await countRemote(fullRange);
+	result.localTotal = await localIdRange(userId, tableName, fullRange).count();
+	await reconcileRange(fullRange, result.remoteTotal);
+
+	result.stamped = await stampRemoteRecords(userId, tableName, firestore, stampOnlyIds);
+
+	const pending = await getLocalSyncTable(tableName)
+		.where("userId")
+		.equals(userId)
+		.and((record: SyncableRecord) => record.pendingSync === true)
+		.toArray();
+	result.pushed = await pushLocalRecords(userId, tableName, firestore, pending);
+
+	await refreshSyncManifestCounts(userId, firestore, [tableName], { allowDecrease: true });
+	if (result.pulled > 0) {
+		try {
+			scheduleAnalyticsRecompute(userId);
+		} catch (error) {
+			console.error("Failed to schedule analytics recompute after reconcile:", error);
+		}
+	}
+
+	return result;
 }
 
 /** Fields synced to Firestore settings/prefs document. biometricCredentialId is intentionally excluded. */

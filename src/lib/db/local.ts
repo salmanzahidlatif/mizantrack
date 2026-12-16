@@ -42,7 +42,7 @@ export const ZAKAT_GOLD_YEAR_ITEMS_BACKFILL_META_ID = "zakatGoldYearItemsBackfil
  * A test pins this to the opened database's `verno`, so bumping one without the other
  * fails loudly.
  */
-export const MIZAN_TRACK_DEXIE_VERSION = 15;
+export const MIZAN_TRACK_DEXIE_VERSION = 16;
 
 let suppressSyncDirtyTracking = 0;
 
@@ -208,6 +208,33 @@ const STORES_V15: StoreSchema = {
 		"id, userId, [userId+date], [userId+recurrenceId], type, date, accountId, categoryId, toAccountId, sourceId, recurrenceId, updatedAt, deletedAt, pendingSync",
 };
 
+// Version 16: Index every synced table by [userId+id]. Count reconciliation with
+// Firebase compares ID ranges, and this lets a range be counted (and split at its
+// median) straight from the index instead of walking every row on the device.
+const USER_ID_RANGE_INDEXED_TABLES = [
+	"accounts",
+	"categories",
+	"transactions",
+	"budgets",
+	"goldItems",
+	"zakatCalculations",
+	"zakatPayments",
+	"reportAccountTags",
+	"reportProjects",
+	"reportTransactionTags",
+	"reportManualEntries",
+	"reportMonthlySalaryRows",
+	"zakatYears",
+	"zakatGoldYears",
+	"zakatGoldYearItems",
+] as const;
+const STORES_V16: StoreSchema = {
+	...STORES_V15,
+	...Object.fromEntries(
+		USER_ID_RANGE_INDEXED_TABLES.map((table) => [table, `${STORES_V15[table]}, [userId+id]`])
+	),
+};
+
 export class MizanTrackDB extends Dexie {
 	accounts!: Table<Account>;
 	categories!: Table<Category>;
@@ -293,6 +320,7 @@ export class MizanTrackDB extends Dexie {
 				});
 			});
 		this.version(15).stores(STORES_V15);
+		this.version(16).stores(STORES_V16);
 
 		installSyncDirtyHooks(this.accounts);
 		installSyncDirtyHooks(this.categories);

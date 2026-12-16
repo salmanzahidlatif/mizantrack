@@ -28,7 +28,7 @@ import {
 	clearFirestoreForUser,
 	getFirestoreUsage,
 	getSyncBackupCounts,
-	repairSyncFromFirestore,
+	reconcileTableWithFirestore,
 } from "@/lib/db/sync";
 import { parseFirebaseConfigJson } from "@/lib/firebaseConfigParser";
 import { useSyncStore } from "@/store/sync-store";
@@ -226,26 +226,18 @@ export function FirebaseSyncPanel({ userId }: FirebaseSyncPanelProps) {
 	async function handleRepairTable(table: SyncableTable) {
 		setRepairingTable(table);
 		try {
-			const result = await repairSyncFromFirestore(userId, [table]);
-			const repaired = result.tables[0];
+			const result = await reconcileTableWithFirestore(userId, table);
 			toast.success(
-				`Repair scanned ${formatBackupCount(
-					result.totalRemoteScanned
-				)} Firebase ${getBackupTableLabel(table).toLowerCase()} rows, pulled ${formatBackupCount(
-					result.totalPulled
-				)}, and re-stamped ${formatBackupCount(result.totalStamped)}.`
+				`Reconciled ${getBackupTableLabel(table).toLowerCase()}: downloaded ${formatBackupCount(
+					result.remoteScanned
+				)} of ${formatBackupCount(result.remoteTotal)} Firebase rows, pulled ${formatBackupCount(
+					result.pulled
+				)}, uploaded ${formatBackupCount(result.pushed)}.`
 			);
-			if (repaired?.markedPending) {
-				toast.success(
-					`${formatBackupCount(
-						repaired.markedPending
-					)} newer local rows were marked pending and will upload on the next sync.`
-				);
-			}
 			const counts = await getSyncBackupCounts(userId);
 			setBackupCounts(counts);
 		} catch (err) {
-			toast.error(err instanceof Error ? err.message : "Failed to repair from Firebase.");
+			toast.error(err instanceof Error ? err.message : "Failed to reconcile with Firebase.");
 		} finally {
 			setRepairingTable(null);
 		}
@@ -446,8 +438,7 @@ export function FirebaseSyncPanel({ userId }: FirebaseSyncPanelProps) {
 						<div className="space-y-1.5">
 							{backupCounts.tables.map((t) => {
 								const status = getBackupTableStatus(t);
-								const canRepair = status.tone === "review" && t.remote > t.local;
-								const repairReadEstimate = Math.max(0, t.remote);
+								const canRepair = status.tone === "review";
 
 								return (
 									<details
@@ -474,10 +465,9 @@ export function FirebaseSyncPanel({ userId }: FirebaseSyncPanelProps) {
 											{canRepair && (
 												<div className="space-y-1 rounded-md border border-destructive/20 bg-destructive/5 p-2">
 													<p>
-														Repair is opt-in. It will full-scan this Firebase collection (about{" "}
-														{formatBackupCount(repairReadEstimate)} document reads), pull any rows
-														missing locally, and re-stamp rows that are missing
-														<code className="mx-1 rounded bg-background px-1">syncedAt</code>.
+														Sync reconciles this automatically. Reconcile now compares Firebase and
+														this device in ID ranges using count queries and downloads only the
+														ranges that differ, so it reads a small fraction of the collection.
 													</p>
 													<Button
 														type="button"
@@ -493,7 +483,7 @@ export function FirebaseSyncPanel({ userId }: FirebaseSyncPanelProps) {
 														) : (
 															<RefreshCw className="mr-1.5 h-3 w-3" />
 														)}
-														Repair from Firebase
+														Reconcile now
 													</Button>
 												</div>
 											)}

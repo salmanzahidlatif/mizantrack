@@ -9,7 +9,7 @@ const mocks = vi.hoisted(() => ({
 	clearFirestoreForUser: vi.fn(),
 	getFirestoreUsage: vi.fn(),
 	getSyncBackupCounts: vi.fn(),
-	repairSyncFromFirestore: vi.fn(),
+	reconcileTableWithFirestore: vi.fn(),
 	resetFirestoreForUser: vi.fn(),
 	triggerSync: vi.fn(),
 	upsertDbConfig: vi.fn(),
@@ -42,7 +42,7 @@ vi.mock("@/lib/db/sync", () => ({
 	clearFirestoreForUser: mocks.clearFirestoreForUser,
 	getFirestoreUsage: mocks.getFirestoreUsage,
 	getSyncBackupCounts: mocks.getSyncBackupCounts,
-	repairSyncFromFirestore: mocks.repairSyncFromFirestore,
+	reconcileTableWithFirestore: mocks.reconcileTableWithFirestore,
 }));
 
 vi.mock("@/store/sync-store", () => ({
@@ -65,12 +65,15 @@ describe("FirebaseSyncPanel backup counts", () => {
 	beforeEach(() => {
 		vi.clearAllMocks();
 		mocks.getFirestoreUsage.mockResolvedValue(null);
-		mocks.repairSyncFromFirestore.mockResolvedValue({
-			tables: [],
-			totalRemoteScanned: 0,
-			totalPulled: 0,
-			totalStamped: 0,
-			totalMarkedPending: 0,
+		mocks.reconcileTableWithFirestore.mockResolvedValue({
+			table: "transactions",
+			remoteTotal: 0,
+			localTotal: 0,
+			countQueries: 0,
+			remoteScanned: 0,
+			pulled: 0,
+			stamped: 0,
+			pushed: 0,
 		});
 	});
 
@@ -149,7 +152,7 @@ describe("FirebaseSyncPanel backup counts", () => {
 		).toBeInTheDocument();
 	});
 
-	it("offers an opt-in full-scan repair when Firebase has extra rows", async () => {
+	it("offers a targeted reconcile instead of a full-scan repair when counts differ", async () => {
 		const mismatchCounts: SyncBackupCounts = {
 			tables: [
 				{
@@ -183,32 +186,27 @@ describe("FirebaseSyncPanel backup counts", () => {
 		mocks.getSyncBackupCounts
 			.mockResolvedValueOnce(mismatchCounts)
 			.mockResolvedValueOnce(healedCounts);
-		mocks.repairSyncFromFirestore.mockResolvedValueOnce({
-			tables: [
-				{
-					table: "transactions",
-					remoteScanned: 11433,
-					pulled: 2,
-					stamped: 2,
-					markedPending: 0,
-				},
-			],
-			totalRemoteScanned: 11433,
-			totalPulled: 2,
-			totalStamped: 2,
-			totalMarkedPending: 0,
+		mocks.reconcileTableWithFirestore.mockResolvedValueOnce({
+			table: "transactions",
+			remoteTotal: 11433,
+			localTotal: 11431,
+			countQueries: 6,
+			remoteScanned: 412,
+			pulled: 2,
+			stamped: 0,
+			pushed: 0,
 		});
 
 		render(<FirebaseSyncPanel userId="owner-user" />);
 
 		const transactions = await screen.findByLabelText("Transactions backup status");
 		expect(within(transactions).getByText("Review counts")).toBeInTheDocument();
-		expect(within(transactions).getByText(/about 11,433 document reads/)).toBeInTheDocument();
+		expect(within(transactions).getByText(/downloads only the ranges/)).toBeInTheDocument();
 
-		fireEvent.click(within(transactions).getByRole("button", { name: /repair from firebase/i }));
+		fireEvent.click(within(transactions).getByRole("button", { name: /reconcile now/i }));
 
 		await waitFor(() => {
-			expect(mocks.repairSyncFromFirestore).toHaveBeenCalledWith("owner-user", ["transactions"]);
+			expect(mocks.reconcileTableWithFirestore).toHaveBeenCalledWith("owner-user", "transactions");
 		});
 		expect(await screen.findByText("Reconciled")).toBeInTheDocument();
 	});

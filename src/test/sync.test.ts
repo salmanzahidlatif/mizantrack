@@ -6,7 +6,7 @@
  */
 import "fake-indexeddb/auto";
 
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { flushAnalyticsRecompute } from "@/lib/analytics/scheduleRecompute";
 import { db, withoutSyncDirtyTracking } from "@/lib/db/local";
@@ -17,6 +17,7 @@ import {
 	FIRESTORE_SYNC_TIMEOUT_MS,
 	getFirestoreUsage,
 	getSyncBackupCounts,
+	reconcileTableWithFirestore,
 	repairSyncFromFirestore,
 	syncAll,
 } from "@/lib/db/sync";
@@ -1087,6 +1088,169 @@ describe("syncAll — per-table watermarks", () => {
 			expect(meta?.timestamp).toBe(0);
 			expect(await db.syncMeta.get(`syncedAtMigration:${table}:v1`)).toBeTruthy();
 		}
+	});
+});
+
+describe("reconcileTableWithFirestore — targeted count healing", () => {
+	const USER_ID = "sync-reconcile-test-user";
+
+	beforeEach(async () => {
+		await db.transactions.where("userId").equals(USER_ID).delete();
+		await db.syncMeta.bulkDelete(coreSyncMetaKeys());
+	});
+
+	afterEach(async () => {
+		// Pulled rows schedule a recompute; finish it before the next test clears the table.
+		await flushAnalyticsRecompute(USER_ID);
+	});
+
+	function remoteDoc(index: number) {
+		const id = `txn-${String(index).padStart(5, "0")}`;
+		return {
+			id,
+			data: () => ({
+				id,
+				userId: USER_ID,
+				type: "Expense" as const,
+				date: 10_000 + index,
+				amount: index,
+				accountId: "acc-1",
+				updatedAt: 20_000 + index,
+				syncedAt: firestoreTimestamp(30_000 + index),
+			}),
+		};
+	}
+
+	type Constraint = { type: string; field?: string; operator?: string; value?: unknown };
+
+	/** A Firestore mock that honours document-ID range filters, ordering and paging. */
+	async function configureIdRangeFirestore(remoteDocs: ReturnType<typeof remoteDoc>[]) {
+		const { firestore, mockSet } = await configureEmptySyncMocks();
+		const collectionPath = `users/${USER_ID}/transactions`;
+		let documentReads = 0;
+		let countQueries = 0;
+
+		vi.mocked(firestore.where).mockImplementation(((
+			field: string,
+			operator: string,
+			value: unknown
+		) => ({ type: "where", field, operator, value })) as unknown as typeof firestore.where);
+		vi.mocked(firestore.orderBy).mockImplementation(((field: string) => ({
+			type: "orderBy",
+			field,
+		})) as unknown as typeof firestore.orderBy);
+		vi.mocked(firestore.limit).mockImplementation(((count: number) => ({
+			type: "limit",
+			value: count,
+		})) as unknown as typeof firestore.limit);
+		vi.mocked(firestore.startAfter).mockImplementation(((docSnap: unknown) => ({
+			type: "startAfter",
+			value: docSnap,
+		})) as unknown as typeof firestore.startAfter);
+		vi.mocked(firestore.query).mockImplementation(((
+			ref: { path?: string },
+			...constraints: Constraint[]
+		) => ({ path: ref.path, constraints })) as unknown as typeof firestore.query);
+
+		const matching = (ref: unknown) => {
+			const { path, constraints = [] } = ref as { path?: string; constraints?: Constraint[] };
+			if (path !== collectionPath) return [];
+			// Incremental pulls filter on syncedAt; this device is already caught up.
+			if (constraints.some((c) => c.type === "where" && c.field === "syncedAt")) return [];
+			let docs = [...remoteDocs].sort((a, b) => (a.id < b.id ? -1 : 1));
+			for (const c of constraints) {
+				if (c.type !== "where" || c.field !== "__name__") continue;
+				const bound = c.value as string;
+				docs = docs.filter((d) => (c.operator === ">=" ? d.id >= bound : d.id < bound));
+			}
+			const after = constraints.find((c) => c.type === "startAfter")?.value as
+				| { id: string }
+				| undefined;
+			if (after) docs = docs.filter((d) => d.id > after.id);
+			const limit = constraints.find((c) => c.type === "limit")?.value as number | undefined;
+			return limit === undefined ? docs : docs.slice(0, limit);
+		};
+
+		vi.mocked(firestore.getCountFromServer).mockImplementation(async (ref) => {
+			countQueries++;
+			return { data: () => ({ count: matching(ref).length }) } as unknown as Awaited<
+				ReturnType<typeof firestore.getCountFromServer>
+			>;
+		});
+		vi.mocked(firestore.getDocs).mockImplementation(async (ref: unknown) => {
+			const docs = matching(ref);
+			documentReads += docs.length;
+			return { docs } as unknown as Awaited<ReturnType<typeof firestore.getDocs>>;
+		});
+
+		return {
+			mockSet,
+			getDocumentReads: () => documentReads,
+			getCountQueries: () => countQueries,
+		};
+	}
+
+	function localRow(index: number) {
+		const { syncedAt: _syncedAt, ...row } = remoteDoc(index).data();
+		return row;
+	}
+
+	async function seedLocal(indexes: number[]) {
+		await withoutSyncDirtyTracking(async () => {
+			await db.transactions.bulkPut(indexes.map(localRow));
+		});
+	}
+
+	it("pulls only the missing rows without scanning the whole collection", async () => {
+		const remoteDocs = Array.from({ length: 700 }, (_, index) => remoteDoc(index));
+		await seedLocal(
+			Array.from({ length: 700 }, (_, index) => index).filter(
+				(index) => index !== 123 && index !== 156
+			)
+		);
+		const { getDocumentReads } = await configureIdRangeFirestore(remoteDocs);
+
+		const result = await reconcileTableWithFirestore(USER_ID, "transactions");
+
+		expect(result).toMatchObject({ remoteTotal: 700, localTotal: 698, pulled: 2, pushed: 0 });
+		expect(await db.transactions.get("txn-00123")).toMatchObject({ amount: 123 });
+		expect(await db.transactions.get("txn-00156")).toMatchObject({ amount: 156 });
+		// A full scan would read all 700; only the half that differs is fetched.
+		expect(getDocumentReads()).toBeLessThan(400);
+	});
+
+	it("uploads a local row Firebase never received", async () => {
+		const remoteDocs = Array.from({ length: 5 }, (_, index) => remoteDoc(index));
+		await seedLocal([0, 1, 2, 3, 4]);
+		await withoutSyncDirtyTracking(async () => {
+			await db.transactions.put(localRow(5));
+		});
+		const { mockSet } = await configureIdRangeFirestore(remoteDocs);
+
+		const result = await reconcileTableWithFirestore(USER_ID, "transactions");
+
+		expect(result).toMatchObject({ pulled: 0, pushed: 1 });
+		expect(mockSet).toHaveBeenCalledWith(
+			expect.objectContaining({ path: `users/${USER_ID}/transactions/txn-00005` }),
+			expect.objectContaining({ id: "txn-00005" }),
+			{ merge: true }
+		);
+		expect(await db.transactions.get("txn-00005")).toMatchObject({ pendingSync: false });
+	});
+
+	it("syncAll heals a manifest count gap automatically instead of asking for a manual repair", async () => {
+		await db.syncMeta.bulkPut(
+			CORE_SYNC_TABLES.map((table) => ({ id: `syncedAtMigration:${table}:v1`, timestamp: 1 }))
+		);
+		const remoteDocs = Array.from({ length: 40 }, (_, index) => remoteDoc(index));
+		await seedLocal(Array.from({ length: 38 }, (_, index) => index));
+		await configureIdRangeFirestore(remoteDocs);
+
+		const result = await syncAll(USER_ID);
+
+		expect(result.status).toBe("success");
+		expect(result.manifestMismatches).toBeUndefined();
+		expect(await db.transactions.where("userId").equals(USER_ID).count()).toBe(40);
 	});
 });
 
